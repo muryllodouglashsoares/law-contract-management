@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from '@prisma/client';
+import type { ContractStatus, Prisma, PrismaClient } from '@prisma/client';
 
 import { AUDIT_ACTIONS, SYSTEM_ACTOR_LABEL, writeAuditLog } from '../../shared/domain/audit';
 import { createNotification } from '../../shared/domain/notify';
@@ -126,6 +126,13 @@ export class ContractSignatureService {
     const expiresAt = new Date(now.getTime() + this.config.expirationHours * 60 * 60 * 1000);
 
     const signature = await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      // Trava a linha do contrato: gerações simultâneas se serializam (garante UM único link ativo) e o
+      // status é revalidado já sob o lock — o contrato pode ter sido assinado/cancelado após a leitura acima.
+      const locked = await tx.$queryRaw<{ status: ContractStatus }[]>`SELECT "status" FROM "contracts" WHERE "id" = ${contract.id} AND "officeId" = ${actor.officeId} FOR UPDATE`;
+      if (!locked[0] || !SIGNABLE_CONTRACT_STATUSES.includes(locked[0].status)) {
+        throw new ConflictError('Só é possível gerar o link de aceite para contratos enviados ou em revisão.');
+      }
+
       // Um único link ativo por contrato: links anteriores ainda não usados são invalidados.
       await tx.contractPublicSignature.updateMany({
         where: { contractId: contract.id, officeId: actor.officeId, usedAt: null, revokedAt: null },
@@ -317,6 +324,10 @@ export class ContractSignatureService {
     });
 
     await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      // Mesma ordem de locks de createLink (contrato → assinatura): sem isso, assinar e gerar um novo link
+      // ao mesmo tempo travariam em ordem inversa e o Postgres derrubaria uma das transações (deadlock).
+      await tx.$queryRaw`SELECT "id" FROM "contracts" WHERE "id" = ${sig.contractId} AND "officeId" = ${sig.officeId} FOR UPDATE`;
+
       const claimed = await tx.contractPublicSignature.updateMany({
         where: { id: sig.id, usedAt: null, revokedAt: null, expiresAt: { gt: signedAt } },
         data: {

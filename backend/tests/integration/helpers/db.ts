@@ -2,11 +2,31 @@ import { prisma } from '../../../src/shared/database/prisma';
 import { hashPassword } from '../../../src/shared/auth/password';
 
 /**
+ * Trava de segurança: os testes de integração fazem TRUNCATE. Recusa operar em qualquer banco cujo nome
+ * não termine em "_test" (ex.: DATABASE_URL de desenvolvimento ou produção presente no ambiente).
+ */
+export function assertTestDatabase(): void {
+  const raw = process.env.DATABASE_URL ?? '';
+  let database = '';
+  try {
+    database = decodeURIComponent(new URL(raw).pathname.replace(/^\//, ''));
+  } catch {
+    // URL inválida: cai na recusa abaixo
+  }
+  if (!/_test$/.test(database)) {
+    throw new Error(
+      `Recusado: DATABASE_URL aponta para o banco "${database || '(indefinido)'}", e os testes de integração apagam dados. Use um banco terminado em "_test" (ex.: lexcontract_test).`,
+    );
+  }
+}
+
+/**
  * Remove todos os dados das tabelas usadas nos testes de integração.
  * TRUNCATE ... CASCADE evita ter que respeitar a ordem de dependência
  * das foreign keys manualmente.
  */
 export async function resetDatabase(): Promise<void> {
+  assertTestDatabase();
   await prisma.$executeRawUnsafe(
     'TRUNCATE TABLE "audit_logs", "push_subscriptions", "notifications", "payments", "documents", "contract_public_signatures", "contract_versions", "contracts", "contract_templates", "clients", "users", "offices" RESTART IDENTITY CASCADE',
   );
@@ -84,7 +104,7 @@ export async function createFixtureClientAndTemplate(
 }
 
 export interface ContractFixtureOverrides {
-  status?: 'RASCUNHO' | 'PRONTO_ENVIO' | 'ENVIADO' | 'EM_REVISAO' | 'ASSINADO' | 'ATIVO' | 'ENCERRADO' | 'CANCELADO';
+  status?: 'RASCUNHO' | 'PRONTO_ENVIO' | 'APROVADO' | 'ENVIADO' | 'EM_REVISAO' | 'ASSINADO' | 'ATIVO' | 'ENCERRADO' | 'CANCELADO';
   value?: number;
   object?: string;
   startDate?: Date;

@@ -151,7 +151,12 @@ export class PaymentService {
     }
 
     await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      const payment = await tx.payment.update({ where: { id }, data });
+      // Condicional: só edita se a parcela AINDA estiver pendente (pode ter sido baixada após a leitura).
+      const claimed = await tx.payment.updateMany({ where: { id, officeId: actor.officeId, status: 'PENDING' }, data });
+      if (claimed.count !== 1) {
+        throw new ConflictError('Só é possível editar uma parcela pendente');
+      }
+      const payment = existing;
 
       await writeAuditLog(tx, {
         officeId: actor.officeId,
@@ -262,14 +267,20 @@ export class PaymentService {
     }
 
     await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      const payment = await tx.payment.update({
-        where: { id },
+      // Baixa condicional: só UMA requisição consegue passar de PENDING para PAID. Requisições
+      // concorrentes ou repetidas (retry após timeout) recebem 409 e não regravam forma/data nem auditoria.
+      const claimed = await tx.payment.updateMany({
+        where: { id, officeId: actor.officeId, status: 'PENDING' },
         data: {
           status: 'PAID',
           method: PAYMENT_METHOD_FROM_API(data.method),
           paidAt: data.paidAt ?? new Date(),
         },
       });
+      if (claimed.count !== 1) {
+        throw new ConflictError('Este pagamento já foi registrado ou não está mais pendente');
+      }
+      const payment = existing;
 
       await writeAuditLog(tx, {
         officeId: actor.officeId,

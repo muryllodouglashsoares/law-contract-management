@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
 
 import { env } from '../../config/env';
@@ -41,6 +42,14 @@ export function errorHandler(
     }
 
     reply.status(error.statusCode).send(body);
+    return;
+  }
+
+  // Violação de índice único que escapou da checagem prévia (corrida entre duas requisições): é um
+  // conflito do cliente, não um erro do servidor. Nenhum detalhe do banco é exposto.
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+    request.log.warn({ code: error.code, target: error.meta?.target }, 'Violação de unicidade (corrida)');
+    reply.status(409).send({ error: { code: 'CONFLICT', message: 'Já existe um registro com estes dados.' } });
     return;
   }
 

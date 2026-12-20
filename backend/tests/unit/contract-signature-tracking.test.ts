@@ -20,6 +20,8 @@ function makeService(config: Record<string, unknown> = {}) {
   };
   const calls: { where: unknown; data: unknown }[] = [];
   const tx = {
+    // lock do contrato (SELECT ... FOR UPDATE) no início da transação de aceite
+    $queryRaw: vi.fn().mockResolvedValue([]),
     contractPublicSignature: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     contract: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     auditLog: { create: vi.fn().mockResolvedValue({}) },

@@ -229,6 +229,17 @@ export class ContractService {
     const contentChanged = CONTENT_AFFECTING_FIELDS.some((field) => field in data);
 
     await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      // Guarda contra corrida: a leitura acima pode estar obsoleta (o contrato pode ter sido enviado ou
+      // cancelado nesse intervalo). O UPDATE condicional também trava a linha, serializando edições
+      // simultâneas — a leitura da última versão logo abaixo já enxerga a edição anterior.
+      const stillDraft = await tx.contract.updateMany({
+        where: { id, officeId: actor.officeId, status: 'RASCUNHO' },
+        data: { updatedAt: new Date() },
+      });
+      if (stillDraft.count !== 1) {
+        throw new ConflictError('Só é possível editar um contrato enquanto ele está em rascunho');
+      }
+
       const contract = await tx.contract.update({
         where: { id },
         data: {
@@ -305,7 +316,16 @@ export class ContractService {
     }
 
     await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      const contract = await tx.contract.update({ where: { id }, data: { status: target } });
+      // Condicional: se o status mudou depois da leitura acima (operação concorrente), nada é gravado.
+      // Impede, por exemplo, reabrir como ASSINADO um contrato que acabou de ser CANCELADO.
+      const moved = await tx.contract.updateMany({
+        where: { id, officeId: actor.officeId, status: existing.status as ContractStatus },
+        data: { status: target },
+      });
+      if (moved.count !== 1) {
+        throw new ConflictError('O contrato foi alterado por outra operação. Recarregue e tente novamente.');
+      }
+      const contract = existing; // o número do contrato não muda nesta operação
 
       const action =
         target === 'ENVIADO' ? AUDIT_ACTIONS.SENT : target === 'ASSINADO' ? AUDIT_ACTIONS.SIGNED : AUDIT_ACTIONS.STATUS_CHANGED;
