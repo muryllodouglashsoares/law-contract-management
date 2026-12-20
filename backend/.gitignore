@@ -29,3 +29,6 @@ uploads/
 
 # Arquivos gerados pelos testes de integração
 uploads-test/
+
+# resultados locais dos testes de carga
+load/results/

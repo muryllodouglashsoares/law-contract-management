@@ -3,13 +3,13 @@
 Backend do LexContract, SaaS de gestão de contratos de prestação de serviços
 jurídicos para advogados autônomos e pequenos escritórios de advocacia.
 
-Esta é a **fundação inicial** do backend: infraestrutura, autenticação,
-usuários e RBAC. Os módulos de domínio (Clientes, Contratos, Modelos,
-Documentos, Pagamentos, Notificações, Auditoria, Dashboard) ainda **não**
-foram implementados — veja [Próximos módulos](#próximos-módulos).
+A API cobre autenticação (JWT, 2FA opcional), usuários e RBAC, escritórios, clientes, modelos e
+contratos (com versões e aprovação interna), documentos, pagamentos, notificações (incluindo Web Push),
+auditoria, dashboard, busca global, aceite eletrônico por link público e jobs agendados. O isolamento entre
+escritórios é feito por `officeId` em todos os services.
 
-O frontend (`../src`) continua usando `src/data/mock.ts` normalmente nesta
-etapa. A integração real frontend → backend é um passo futuro.
+O frontend (`../src`) consome esta API. Para entender o que foi validado, como operar e recuperar o sistema, veja
+`../docs/` (testes de isolamento e de integridade, testes de carga, operação do banco e recuperação).
 
 ## Índice
 
@@ -25,7 +25,7 @@ etapa. A integração real frontend → backend é um passo futuro.
 - [Testes](#testes)
 - [Scripts disponíveis](#scripts-disponíveis)
 - [Endpoints existentes](#endpoints-existentes)
-- [Próximos módulos](#próximos-módulos)
+- [Módulos](#módulos)
 - [Decisões arquiteturais](#decisões-arquiteturais)
 - [Troubleshooting](#troubleshooting)
 
@@ -280,10 +280,9 @@ npm run db:migrate:deploy   # aplica migrations existentes sem gerar novas (prod
 npm run db:generate          # regenera o Prisma Client a partir do schema
 ```
 
-A migration inicial (`prisma/migrations/`) cria as tabelas `offices` e
-`users`. Ela é gerada automaticamente na primeira execução de `npm run
-db:migrate` — veja a nota em [Troubleshooting](#troubleshooting) sobre por
-que ela não foi gerada previamente neste ambiente de desenvolvimento.
+O diretório `prisma/migrations/` contém o histórico completo (13 migrations, aplicadas na ordem; nenhuma migration
+já aplicada deve ser editada). Em produção as migrations rodam no start do contêiner (`Dockerfile`).
+Processo de criação, aplicação, falha e recuperação: [`../docs/operacao-banco-e-migrations.md`](../docs/operacao-banco-e-migrations.md).
 
 ## Seed
 
@@ -291,17 +290,18 @@ que ela não foi gerada previamente neste ambiente de desenvolvimento.
 npm run db:seed
 ```
 
-Cria 1 escritório e 3 usuários de desenvolvimento:
+Cria 1 escritório fictício e 3 usuários de desenvolvimento (um por papel). **Não há senha fixa no código**: defina
+`SEED_PASSWORD` (mesma senha para os três) ou `SEED_ADMIN_PASSWORD` / `SEED_LAWYER_PASSWORD` /
+`SEED_ASSISTANT_PASSWORD` no `.env`; só o hash bcrypt é gravado.
 
-| Papel       | E-mail                            | Senha       |
-| ----------- | ---------------------------------- | ----------- |
-| ADMIN       | `muryllo@escritorio.com.br`        | `Senha@123` |
-| LAWYER      | `advogado@escritorio.com.br`       | `Senha@123` |
-| ASSISTANT   | `assistente@escritorio.com.br`     | `Senha@123` |
+| Papel     | E-mail                         |
+| --------- | ------------------------------ |
+| ADMIN     | `muryllo@escritorio.com.br`    |
+| LAWYER    | `advogado@escritorio.com.br`   |
+| ASSISTANT | `assistente@escritorio.com.br` |
 
-⚠️ **Credenciais apenas para desenvolvimento.** Nunca as utilize em
-produção — troque o seed ou crie usuários reais via um fluxo de
-administração (a ser implementado em uma etapa futura).
+⚠️ **Apenas para desenvolvimento e testes.** O seed é bloqueado quando `NODE_ENV=production`. Usuários reais são
+criados pelo ADMIN (`POST /users`), com senha provisória e troca obrigatória.
 
 ## Testes
 
@@ -332,13 +332,27 @@ npm run test:coverage # com relatório de cobertura
   (configurável via `DATABASE_URL` antes de rodar `npm test` — ver
   `vitest.config.ts`).
 
+  > ⚠️ Os testes de integração **apagam dados** (`TRUNCATE`). Por segurança, `tests/integration/helpers/db.ts`
+  > recusa operar em qualquer banco cujo nome não termine em `_test`. Nunca deixe uma `DATABASE_URL` de
+  > desenvolvimento ou produção no ambiente ao rodar `npm test`.
+
+  Suítes de qualidade e o que cada uma prova:
+
+  | Arquivo | Prova |
+  | --- | --- |
+  | `tenant-isolation.test.ts` | Um escritório não lê nem altera dados de outro (ataques via API, com snapshot do banco). [`../docs/testes-isolamento-multitenant.md`](../docs/testes-isolamento-multitenant.md) |
+  | `contract-lifecycle`, `payment-integrity`, `signature-integrity`, `client-integrity` | Transições inválidas, repetição, concorrência e falha no meio da transação. [`../docs/testes-integridade-transacional.md`](../docs/testes-integridade-transacional.md) |
+  | `public-signature.test.ts` | Aceite eletrônico: expiração, reutilização, link substituído, assinatura simultânea e vínculo com a versão |
+
+  Desempenho: [`../docs/testes-de-carga.md`](../docs/testes-de-carga.md) (`npm run load:seed` e `npm run load:run`, só em ambiente local).
+
 ## Scripts disponíveis
 
 | Script                  | Descrição                                          |
 | ------------------------ | --------------------------------------------------- |
 | `npm run dev`             | inicia a API com hot-reload                         |
 | `npm run build`            | compila TypeScript para `dist/`                      |
-| `npm start`                 | roda a build compilada (`dist/server.js`)             |
+| `npm start`                 | roda a build compilada (`dist/src/server.js`)         |
 | `npm test`                   | roda todos os testes (Vitest)                          |
 | `npm run test:watch`          | testes em modo watch                                    |
 | `npm run test:coverage`        | testes com cobertura                                     |
@@ -418,15 +432,16 @@ Todas exigem JWT e operam **apenas nas subscriptions do próprio usuário** (qua
 
 ## Cron diário (alertas de renovação)
 
-Sem servidor de cron: o workflow `.github/workflows/contract-renewal-alerts.yml` roda todo dia (11:00 UTC) e faz um
+Sem servidor de cron: o workflow `.github/workflows/contract-renewal-cron.yml` roda todo dia (11:00 UTC) e faz um
 `curl` autenticado no backend publicado. Não sobe o backend nem instala dependências.
 
 1. Gere o segredo: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
-2. GitHub → **Settings → Secrets and variables → Actions** → secret `CRON_SECRET`.
+2. GitHub → **Settings → Secrets and variables → Actions** → secrets `CRON_SECRET` e `BACKEND_URL` (URL https do backend, sem barra final; **ambos são obrigatórios e são *secrets*, não variables**).
 3. Backend (Render → Environment): `CRON_SECRET=<mesmo valor>`.
-4. Se a URL do backend não for a padrão do workflow, crie a *variable* `BACKEND_URL` (mesmo menu, aba *Variables*).
-5. Execução manual: **Actions → Contract renewal alerts → Run workflow** — ou
+4. Execução manual: **Actions → Contract renewal cron → Run workflow** — ou
    `curl -X POST -H "Authorization: Bearer $CRON_SECRET" https://SEU-BACKEND/internal/jobs/contract-renewal-alerts`.
+
+Comportamento em falha, reexecução e diagnóstico: [`../docs/operacao-recuperacao.md`](../docs/operacao-recuperacao.md).
 
 O endpoint aceita só `POST`, não usa o JWT de usuário, compara o segredo em tempo constante (SHA-256 + `timingSafeEqual`),
 responde apenas com contagens e o header `Authorization` é redigido nos logs. Limitações do plano gratuito: o cron do
@@ -540,21 +555,19 @@ usuário é re-sincronizado automaticamente.
 já está pronto para proteger rotas futuras por papel — nenhuma rota atual
 exige um papel específico além de estar autenticado.
 
-## Próximos módulos
+## Módulos
 
-Não implementados nesta etapa, mas a arquitetura (multi-tenant via
-`officeId`, padrão de módulo, error handling, validação, RBAC) já está
-preparada para recebê-los:
+Cada módulo fica em `src/modules/<nome>` com o padrão `routes → controller → service → Prisma`:
 
 ```text
-offices (administração)   clients            contract-templates
-contracts                  contract-versions   documents
-payments                    notifications        audit
-dashboard
+auth                 users              offices            clients
+contract-templates   contracts          documents          payments
+notifications        audit              dashboard          search
+contract-signatures  contract-renewal   internal-jobs
 ```
 
-E, mais adiante: assinatura digital, relatórios, integrações, assistência
-com IA.
+Fora do escopo atual (não implementado): assinatura digital com certificado (ICP-Brasil), gateway de pagamento e
+integrações financeiras.
 
 ## Decisões arquiteturais
 
@@ -611,16 +624,8 @@ bloquear esse domínio, o `npm install` falha. Libere o acesso a
 interno) e rode `npm install` novamente — isso não é um problema do código,
 é uma dependência externa do próprio Prisma CLI.
 
-> Nota de desenvolvimento: o ambiente onde este backend foi construído tem
-> acesso de rede restrito a poucos domínios (registries de pacotes, GitHub,
-> etc.) e **não** inclui `binaries.prisma.sh`. Por isso, `prisma generate`,
-> `prisma migrate dev` e os testes de integração não puderam ser executados
-> até o final durante o desenvolvimento — apenas os testes unitários (que
-> não dependem do Prisma Client gerado) foram validados localmente. O
-> schema, os services e as rotas foram revisados cuidadosamente contra a
-> documentação oficial do Prisma 6, mas rode `npm run db:migrate` e `npm
-> test` no seu ambiente (com acesso normal à internet) para validar a
-> ponta a ponta antes de considerar esta etapa 100% concluída.
+> Para validar o ambiente de ponta a ponta, rode `npm run typecheck` e `npm test` (com o banco `_test` da seção
+> [Testes](#testes)). Os testes de integração exigem PostgreSQL acessível.
 
 **Erro `DATABASE_URL inválida` ou `JWT_SECRET é obrigatória` ao iniciar.**
 Confira se copiou `.env.example` para `.env` e preencheu os valores — a
@@ -683,9 +688,9 @@ npm run build && npm test
 
 ### Jobs de alerta (GitHub Actions)
 
-`.github/workflows/alerts-cron.yml` roda todo dia às 11:05 UTC (08:05 BRT) e chama os dois endpoints acima em jobs
-paralelos, com os **mesmos secrets** do job de renovação (`BACKEND_URL`, `CRON_SECRET`). Execução manual:
-*Actions → Alerts cron → Run workflow*, ou:
+Os endpoints `payment-due-alerts` e `signature-link-alerts` existem e são idempotentes, mas **nenhum workflow do
+repositório os agenda hoje** (o único workflow agendado é `contract-renewal-cron.yml`, que chama só a renovação).
+Para executá-los, chame-os manualmente (ou crie um workflow equivalente ao de renovação):
 
 ```bash
 curl -X POST -H "Authorization: Bearer $CRON_SECRET" https://SEU-BACKEND/internal/jobs/payment-due-alerts

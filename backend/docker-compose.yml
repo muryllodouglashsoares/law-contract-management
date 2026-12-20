@@ -52,7 +52,7 @@ services:
       VAPID_SUBJECT: ${VAPID_SUBJECT:-}
     ports:
       - '3333:3333'
-    command: sh -c "npx prisma migrate deploy && node dist/server.js"
+    command: sh -c "npx prisma migrate deploy && node dist/src/server.js"
 
 volumes:
   lexcontract_postgres_data:

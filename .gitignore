@@ -24,3 +24,7 @@ logs/
 /playwright-report/
 /test-results/
 /blob-report/
+
+# backups do banco (contêm dados pessoais): nunca versionar
+*.dump
+*.sql.gz

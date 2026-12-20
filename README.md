@@ -98,13 +98,19 @@ npm install
 npm run dev
 ```
 
-Usuários de desenvolvimento criados pelo seed (senha `Senha@123` para todos):
+Requisitos: Node.js 20+ (a CI usa Node 20), npm e PostgreSQL 16.
+
+Usuários de desenvolvimento criados pelo seed. **Não há senha fixa no código**: defina `SEED_PASSWORD` (ou
+`SEED_ADMIN_PASSWORD`, `SEED_LAWYER_PASSWORD`, `SEED_ASSISTANT_PASSWORD`) no `backend/.env` antes de rodar
+`npm run db:seed`; o seed é bloqueado com `NODE_ENV=production`.
 
 | Papel     | E-mail                         |
 | --------- | ------------------------------ |
 | ADMIN     | `muryllo@escritorio.com.br`    |
 | LAWYER    | `advogado@escritorio.com.br`   |
 | ASSISTANT | `assistente@escritorio.com.br` |
+
+Os dados do seed (escritório, clientes, contratos) são **fictícios**.
 
 ### Docker
 
@@ -205,17 +211,56 @@ Leitura (`GET`) desses recursos, e todos os demais módulos (clientes, documento
 
 ## Qualidade, CI/CD e operação
 
-- **Testes**: Vitest (unitários + integração via `app.inject()`) no backend e **4 fluxos E2E com Playwright** (login, criar contrato, enviar contrato, registrar pagamento).
+- **Testes**: Vitest no backend (unitários + integração via `app.inject()` contra PostgreSQL real) e **4 fluxos E2E com Playwright** (login, criar contrato, enviar contrato, registrar pagamento).
 - **CI** (GitHub Actions): `frontend` · `backend` · `docker` · `e2e` em todo push e PR.
 - **Deploy**: só roda em `push` para `main`, **depois** de todos os gates passarem, via Deploy Hooks do Render (API) e do Cloudflare Pages (frontend).
 - **Observabilidade**: Sentry opcional (sem DSN, nada é enviado), com tokens de assinatura redigidos.
 
-Detalhes em:
+### Como executar os testes
+
+Os testes de integração precisam de um PostgreSQL com um banco dedicado cujo nome **termine em `_test`** (eles apagam dados e recusam rodar em outro banco).
+
+```bash
+cd backend
+createdb lexcontract_test      # ou: docker exec lexcontract-postgres psql -U postgres -c "CREATE DATABASE lexcontract_test"
+DATABASE_URL="postgresql://postgres:postgres@localhost:5432/lexcontract_test?schema=public" npx prisma migrate deploy
+npm run typecheck
+npm test                       # unitários + integração
+```
+
+E2E: [docs/testes-e2e.md](docs/testes-e2e.md). Passo a passo para Windows: [docs/testes-isolamento-multitenant.md](docs/testes-isolamento-multitenant.md), seção 2.
+
+### O que foi validado (e onde está a evidência)
+
+| Garantia | Evidência | Como reproduzir |
+| --- | --- | --- |
+| Um escritório não lê nem altera dados de outro (contratos, clientes, documentos, pagamentos, modelos, usuários, notificações, auditoria) | `backend/tests/integration/tenant-isolation.test.ts`: 71 ataques via API, cada um com verificação de status, de vazamento e do banco inteiro antes/depois. A suíte falha se as consultas perderem o filtro por escritório (5 falhas injetadas manualmente, todas detectadas) | [matriz de cobertura](docs/testes-isolamento-multitenant.md) |
+| Transições de status, repetição, concorrência e falha no meio da transação (contrato, aceite, pagamentos) | `contract-lifecycle`, `payment-integrity`, `signature-integrity`, `client-integrity`. Os testes expuseram 9 problemas de concorrência e atomicidade, corrigidos | [integridade transacional](docs/testes-integridade-transacional.md) |
+| Aceite eletrônico: link expirado, reutilizado, substituído, assinado em paralelo, vinculado à versão exata | `backend/tests/integration/public-signature.test.ts` | `npm test` |
+| Linha de base de desempenho de endpoints críticos | Uma execução local documentada, com limitações | [testes de carga](docs/testes-de-carga.md) |
+| Backup, restore e verificação do PostgreSQL | Comandos executados em PostgreSQL 16 local (18 tabelas, contagens idênticas) | [banco e migrations](docs/operacao-banco-e-migrations.md) |
+
+### Limitações conhecidas
+
+- **Sem validação com usuários reais.** Não houve piloto com advogados nem escritórios: não há evidência de adoção ou de adequação comercial. O roteiro está em [docs/piloto.md](docs/piloto.md).
+- **Assinatura eletrônica simples** (aceite por link): não é assinatura digital ICP-Brasil e não substitui certificado digital. O projeto não alega conformidade com a LGPD.
+- **Não há integração de pagamento**: o recebimento de parcelas é uma baixa manual e auditada (o Pix copia e cola valida o código, mas não confirma o pagamento).
+- **Jobs agendados:** só o alerta de renovação está agendado (GitHub Actions). Os alertas de pagamento e de link de assinatura existem como endpoints, mas nenhum workflow os chama. Um erro em um item de um job interrompe o lote. Detalhes em [docs/operacao-recuperacao.md](docs/operacao-recuperacao.md).
+- **Backups automáticos e restore em produção não estão comprovados** (dependem do provedor do banco).
+- Desempenho medido apenas em ambiente local pequeno; não representa o ambiente de produção (instâncias gratuitas, partida a frio).
+- O rate limit do login e dos endpoints públicos é em memória (uma instância).
+- Autorização por papel: criação/edição de contratos, modelos e gestão de usuários exigem papéis específicos; clientes, documentos e pagamentos são acessíveis a qualquer usuário autenticado do escritório (tabela em [Segurança](#segurança)).
+
+### Documentação de operação
 
 - [CI/CD e deploy](docs/ci-cd.md) — jobs, Deploy Hooks, concorrência, migrations em produção, health checks
+- [Banco e migrations](docs/operacao-banco-e-migrations.md) — backup, restore, verificação, migrations e falhas
+- [Recuperação](docs/operacao-recuperacao.md) — health checks, cron, rollback de aplicação × banco
 - [Testes E2E](docs/testes-e2e.md) — fluxos cobertos e como rodar localmente
 - [Observabilidade](docs/observabilidade.md) — Sentry, privacidade e CSP
+- [Demonstração](docs/demonstracao.md) e [piloto](docs/piloto.md) — roteiro de demo e de avaliação com usuários
 - [`backend/README.md`](backend/README.md) — variáveis de ambiente, seed, Web Push, cron de renovação
+- [CHANGELOG](CHANGELOG.md)
 
 ## Case Study
 

@@ -20,6 +20,8 @@
     "db:migrate:deploy": "prisma migrate deploy",
     "db:seed": "tsx prisma/seed.ts",
     "db:studio": "prisma studio",
+    "load:seed": "tsx load/seed-load-data.ts",
+    "load:run": "node load/run-load.mjs",
     "storage:migrate-local": "tsx scripts/migrate-local-files-to-storage.ts",
     "postinstall": "prisma generate"
   },
