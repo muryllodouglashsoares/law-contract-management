@@ -33,7 +33,7 @@ jobs:
   renewal-alerts:
     name: Run contract renewal alerts
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     steps:
       # Os secrets chegam por `env` (mascarados pelo GitHub). Nada é impresso: nem a URL, nem o
@@ -63,27 +63,49 @@ jobs:
           response_file="$(mktemp)"
           trap 'rm -f "$response_file"' EXIT
 
-          # Timeouts generosos: a instância gratuita do Render "dorme" e pode levar ~1 min para acordar.
-          # Repetir é seguro: o job é idempotente no banco. 4xx (ex.: 401) não é repetido.
-          curl_status=0
-          http_code="$(
-            printf 'header = "Authorization: Bearer %s"\n' "$CRON_SECRET" |
-              curl --silent --show-error --fail-with-body \
-                --request POST \
-                --header 'Accept: application/json' \
-                --connect-timeout 30 --max-time 120 \
-                --retry 3 --retry-delay 15 --retry-connrefused \
-                --config - \
-                --output "$response_file" \
-                --write-out '%{http_code}' \
-                "$endpoint"
-          )" || curl_status=$?
+          # A instância gratuita do Render "dorme". Enquanto ela acorda, a borda (Cloudflare) pode
+          # responder 429 com a página "Just a moment..." sem a requisição chegar ao backend. Por isso
+          # as esperas crescem (30s, 60s, 90s, 120s = 5 min no total), em vez de repetir em sequência.
+          # Repetir é seguro: o job é idempotente no banco. Outros 4xx (ex.: 401) não são repetidos.
+          max_attempts=5
+          for attempt in $(seq 1 "$max_attempts"); do
+            : > "$response_file"
+            curl_status=0
+            http_code="$(
+              printf 'header = "Authorization: Bearer %s"\n' "$CRON_SECRET" |
+                curl --silent --show-error --fail-with-body \
+                  --request POST \
+                  --header 'Accept: application/json' \
+                  --user-agent 'lexcontract-cron/1.0 (GitHub Actions)' \
+                  --connect-timeout 30 --max-time 120 \
+                  --config - \
+                  --output "$response_file" \
+                  --write-out '%{http_code}' \
+                  "$endpoint"
+            )" || curl_status=$?
+
+            [ "$curl_status" -eq 0 ] && break
+
+            case "${http_code:-000}" in
+              000|408|429|5??) ;;
+              *) break ;;
+            esac
+            [ "$attempt" -eq "$max_attempts" ] && break
+
+            delay=$((attempt * 30))
+            echo "Tentativa $attempt/$max_attempts falhou (HTTP ${http_code:-000}). Nova tentativa em ${delay}s."
+            sleep "$delay"
+          done
 
           if [ "$curl_status" -ne 0 ]; then
             echo "::error::O job de renovação falhou (curl exit $curl_status, HTTP ${http_code:-000})."
-            # O corpo de erro do backend é só { statusCode, message }: seguro para exibir.
-            head -c 500 "$response_file" || true
-            echo
+            if grep -q 'challenges\.cloudflare\.com\|Just a moment' "$response_file"; then
+              echo "::error::Bloqueio do Cloudflare antes do backend: a requisição não chegou à aplicação (não é o CRON_SECRET). Veja docs/operacao-recuperacao.md, seção 2.5."
+            else
+              # O corpo de erro do backend é só { statusCode, message }: seguro para exibir.
+              head -c 500 "$response_file" || true
+              echo
+            fi
             exit 1
           fi
 
