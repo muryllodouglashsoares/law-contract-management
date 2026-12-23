@@ -43,7 +43,9 @@ describe('.github/workflows/contract-renewal-cron.yml', () => {
     expect(workflow).toMatch(/--fail(-with-body)?\b/);
     expect(workflow).toMatch(/--connect-timeout \d+/);
     expect(workflow).toMatch(/--max-time \d+/);
-    expect(workflow).toMatch(/--retry \d+/);
+    expect(workflow).toMatch(/max_attempts=\d+/);
+    expect(workflow).toMatch(/000\|408\|429\|5\?\?\)/); // só repete falhas transitórias
+    expect(workflow).toMatch(/sleep "\$delay"/);
     expect(workflow).toMatch(/exit 1/);
   });
 
