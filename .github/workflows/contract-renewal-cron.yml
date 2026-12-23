@@ -1,94 +1,124 @@
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
+name: Contract renewal cron
 
-import { describe, expect, it } from 'vitest';
+# Cron diário dos alertas de vencimento de contratos. Workflow INDEPENDENTE do CI (ci.yml):
+# não usa `needs`, não depende de jobs de build/teste e roda mesmo que o último CI tenha falhado.
+#
+#   GitHub Actions → POST /internal/jobs/contract-renewal-alerts → CRON_SECRET →
+#   ContractRenewalJobService → Notification → Web Push
+#
+# Secrets necessários (Settings → Secrets and variables → Actions → Secrets):
+#   BACKEND_URL  URL pública (https) do backend, sem barra final, ex.: https://api.seudominio.com.br
+#   CRON_SECRET  mesmo valor da variável CRON_SECRET configurada no backend
+#
+# A idempotência é do backend (renewalAlertForEndDate + UPDATE condicional): reexecutar o
+# workflow no mesmo dia não duplica notificações nem pushes.
 
-/**
- * O workflow é só um `curl` agendado; estes testes impedem regressões que o quebrariam sem
- * ninguém notar (rota errada, segredo no YAML, dependência do CI). Sem biblioteca de YAML:
- * checagens de texto sobre o arquivo, que é pequeno e de estrutura fixa.
- */
-const WORKFLOW_PATH = path.resolve(process.cwd(), '..', '.github', 'workflows', 'contract-renewal-cron.yml');
-const workflow = readFileSync(WORKFLOW_PATH, 'utf8');
-const ci = readFileSync(path.resolve(process.cwd(), '..', '.github', 'workflows', 'ci.yml'), 'utf8');
+on:
+  schedule:
+    # 11:00 UTC = 08:00 em Brasília (BRT, UTC-3, sem horário de verão). O GitHub pode atrasar
+    # execuções agendadas em alguns minutos em horários de pico.
+    - cron: '0 11 * * *'
+  # Execução manual: Actions → Contract renewal cron → Run workflow.
+  workflow_dispatch:
 
-describe('.github/workflows/contract-renewal-cron.yml', () => {
-  it('estrutura básica: nome, gatilhos, job e step de execução', () => {
-    expect(workflow).not.toMatch(/\t/); // YAML não aceita tabulação
-    expect(workflow).toMatch(/^name: Contract renewal cron$/m);
-    expect(workflow).toMatch(/^on:$/m);
-    expect(workflow).toMatch(/^jobs:$/m);
-    expect(workflow).toMatch(/^ {2}renewal-alerts:$/m);
-    expect(workflow).toMatch(/runs-on: ubuntu-latest/);
-    expect(workflow).toMatch(/timeout-minutes: \d+/);
-  });
+# O workflow só faz uma requisição HTTP: não precisa de nenhuma permissão no repositório.
+permissions: {}
 
-  it('roda diariamente às 11:00 UTC (08:00 BRT) e permite execução manual', () => {
-    expect(workflow).toMatch(/schedule:\s*\n(?:\s*#.*\n)*\s*- cron: '0 11 \* \* \*'/);
-    expect(workflow).toMatch(/^ {2}workflow_dispatch:/m);
-  });
+# Nunca duas execuções ao mesmo tempo (cron + manual). Sem cancelar a que está em andamento.
+concurrency:
+  group: contract-renewal-cron
+  cancel-in-progress: false
 
-  it('chama o endpoint existente do job, via POST, sem criar outro sistema de cron', () => {
-    expect(workflow).toContain('/internal/jobs/contract-renewal-alerts');
-    expect(workflow).toMatch(/--request POST/);
-    expect(workflow).toContain('${BACKEND_URL%/}/internal/jobs/contract-renewal-alerts');
-  });
+jobs:
+  renewal-alerts:
+    name: Run contract renewal alerts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
-  it('autentica com Authorization: Bearer $CRON_SECRET', () => {
-    expect(workflow).toMatch(/Authorization: Bearer %s/);
-    expect(workflow).toMatch(/"\$CRON_SECRET"/);
-  });
+    steps:
+      # Os secrets chegam por `env` (mascarados pelo GitHub). Nada é impresso: nem a URL, nem o
+      # CRON_SECRET. O header de autorização vai por stdin (`--config -`), então o segredo não
+      # aparece na linha de comando do processo.
+      - name: Call POST /internal/jobs/contract-renewal-alerts
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
 
-  it('usa curl com --fail, timeouts e retry; falha o workflow em erro HTTP', () => {
-    expect(workflow).toMatch(/--fail(-with-body)?\b/);
-    expect(workflow).toMatch(/--connect-timeout \d+/);
-    expect(workflow).toMatch(/--max-time \d+/);
-    expect(workflow).toMatch(/max_attempts=\d+/);
-    expect(workflow).toMatch(/000\|408\|429\|5\?\?\)/); // só repete falhas transitórias
-    expect(workflow).toMatch(/sleep "\$delay"/);
-    expect(workflow).toMatch(/exit 1/);
-  });
+          # Remove espaços, quebras de linha e aspas coladas junto com o secret.
+          BACKEND_URL="$(printf '%s' "${BACKEND_URL:-}" | tr -d '[:space:]"'"'"'')"
+          CRON_SECRET="$(printf '%s' "${CRON_SECRET:-}" | tr -d '[:space:]"'"'"'')"
 
-  it('segredos vêm de GitHub Secrets e nunca ficam no YAML', () => {
-    expect(workflow).toContain('BACKEND_URL: ${{ secrets.BACKEND_URL }}');
-    expect(workflow).toContain('CRON_SECRET: ${{ secrets.CRON_SECRET }}');
+          if [ -z "$BACKEND_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "::error::Secrets BACKEND_URL e CRON_SECRET são obrigatórios (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          case "$BACKEND_URL" in
+            https://*) ;;
+            *) echo "::error::O secret BACKEND_URL deve ser uma URL https:// (somente a URL do backend)."; exit 1 ;;
+          esac
 
-    // Nada de valor literal para as variáveis (só a expressão ${{ secrets.* }}).
-    expect(workflow).not.toMatch(/^\s+CRON_SECRET:\s*(?!\$\{\{ secrets\.CRON_SECRET \}\})\S/m);
-    expect(workflow).not.toMatch(/^\s+BACKEND_URL:\s*(?!\$\{\{ secrets\.BACKEND_URL \}\})\S/m);
-    // Nenhuma sequência hexadecimal longa (cara de segredo) nem URL concreta de backend.
-    expect(workflow).not.toMatch(/\b[0-9a-f]{32,}\b/i);
-    expect(workflow).not.toMatch(/onrender\.com|pages\.dev/);
-  });
+          endpoint="${BACKEND_URL%/}/internal/jobs/contract-renewal-alerts"
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
 
-  it('nunca imprime o CRON_SECRET nem a URL do backend', () => {
-    const lines = workflow.split('\n').filter((line) => !/^\s*#/.test(line));
+          # A instância gratuita do Render "dorme". Enquanto ela acorda, a borda (Cloudflare) pode
+          # responder 429 com a página "Just a moment..." sem a requisição chegar ao backend. Por isso
+          # as esperas crescem (30s, 60s, 90s, 120s = 5 min no total), em vez de repetir em sequência.
+          # Repetir é seguro: o job é idempotente no banco. Outros 4xx (ex.: 401) não são repetidos.
+          max_attempts=5
+          for attempt in $(seq 1 "$max_attempts"); do
+            : > "$response_file"
+            curl_status=0
+            http_code="$(
+              printf 'header = "Authorization: Bearer %s"\n' "$CRON_SECRET" |
+                curl --silent --show-error --fail-with-body \
+                  --request POST \
+                  --header 'Accept: application/json' \
+                  --user-agent 'lexcontract-cron/1.0 (GitHub Actions)' \
+                  --connect-timeout 30 --max-time 120 \
+                  --config - \
+                  --output "$response_file" \
+                  --write-out '%{http_code}' \
+                  "$endpoint"
+            )" || curl_status=$?
 
-    // Saída de log (echo) jamais expande o segredo, a URL base ou o endpoint montado.
-    for (const line of lines.filter((l) => /^\s*echo\b/.test(l))) {
-      expect(line).not.toMatch(/\$\{?(CRON_SECRET|BACKEND_URL|endpoint)\b/);
-    }
+            [ "$curl_status" -eq 0 ] && break
 
-    // Os únicos printf que tocam o segredo: a higienização da variável e o header enviado ao curl por stdin.
-    for (const line of lines.filter((l) => /printf/.test(l) && /CRON_SECRET/.test(l))) {
-      expect(line).toMatch(/^\s*CRON_SECRET="\$\(printf '%s'|header = "Authorization: Bearer %s"/);
-    }
+            case "${http_code:-000}" in
+              000|408|429|5??) ;;
+              *) break ;;
+            esac
+            [ "$attempt" -eq "$max_attempts" ] && break
 
-    expect(workflow).toMatch(/--config -/);
-    expect(workflow).not.toMatch(/-H ['"]Authorization/); // o header não vai na linha de comando
-    expect(workflow).not.toMatch(/\bset -x\b/);
-  });
+            delay=$((attempt * 30))
+            echo "Tentativa $attempt/$max_attempts falhou (HTTP ${http_code:-000}). Nova tentativa em ${delay}s."
+            sleep "$delay"
+          done
 
-  it('é independente do CI: sem needs, workflow_run ou gatilhos de push/PR', () => {
-    expect(workflow).not.toMatch(/^\s*needs:/m);
-    expect(workflow).not.toMatch(/workflow_run/);
-    expect(workflow).not.toMatch(/^\s*(push|pull_request):/m);
-    expect(workflow).toMatch(/^permissions: \{\}$/m);
-  });
+          if [ "$curl_status" -ne 0 ]; then
+            echo "::error::O job de renovação falhou (curl exit $curl_status, HTTP ${http_code:-000})."
+            if grep -q 'challenges\.cloudflare\.com\|Just a moment' "$response_file"; then
+              echo "::error::Bloqueio do Cloudflare antes do backend: a requisição não chegou à aplicação (não é o CRON_SECRET). Veja docs/operacao-recuperacao.md, seção 2.5."
+            else
+              # O corpo de erro do backend é só { statusCode, message }: seguro para exibir.
+              head -c 500 "$response_file" || true
+              echo
+            fi
+            exit 1
+          fi
 
-  it('não conflita com o CI: grupos de concurrency distintos e CI sem gatilho agendado', () => {
-    expect(workflow).toMatch(/group: contract-renewal-cron/);
-    expect(ci).not.toMatch(/schedule:/);
-    expect(ci).not.toMatch(/contract-renewal-cron/);
-  });
-});
+          # Proteção extra: um 200 que não seja a resposta do job (ex.: página de manutenção) é falha.
+          if ! jq -e '.status == "ok"' "$response_file" >/dev/null 2>&1; then
+            echo "::error::Resposta inesperada do backend (HTTP $http_code): o corpo não contém status \"ok\"."
+            exit 1
+          fi
+
+          summary="$(jq -r '"processed=\(.processed) notified=\(.notified) skipped=\(.skipped)"' "$response_file")"
+          echo "Job de renovação concluído (HTTP $http_code): $summary"
+          {
+            echo "### Alertas de renovação de contratos"
+            echo
+            echo "- Resultado: \`$summary\`"
+          } >> "$GITHUB_STEP_SUMMARY"
